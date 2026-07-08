@@ -1,0 +1,10 @@
+.venv/
+.repo_git/
+__pycache__/
+*.py[cod]
+
+data/
+artifacts/
+
+.DS_Store
+.ipynb_checkpoints/

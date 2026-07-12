@@ -62,7 +62,11 @@ def main():
                     "Missing cleaned train manifest. Run clean.py before prepare.py."
                 )
             check_cleaned_size(split_dir, args.image_size)
-            data = read_cleaned_labeled_split(split_dir)
+            manifest = pd.read_csv(split_dir / "manifest.csv")
+            data = {
+                "y": manifest["label"].to_numpy(dtype="int8"),
+                "source_class": manifest["source_class"].to_numpy(dtype="int8"),
+            }
             source = {"cleaned_manifest": str(split_dir / "manifest.csv")}
         else:
             split_dir = args.data_dir / split
@@ -72,8 +76,8 @@ def main():
         summary["splits"][split] = {
             "path": str(output_path),
             **source,
-            "n_samples": int(data["x"].shape[0]),
-            "n_features": int(data["x"].shape[1]),
+            "n_samples": int(data["y"].shape[0]),
+            "n_features": int(data["x"].shape[1]) if "x" in data else 0,
             "n_real": int((data["y"] == 0).sum()),
             "n_ai": int((data["y"] == 1).sum()),
         }

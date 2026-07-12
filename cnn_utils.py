@@ -13,11 +13,12 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from ml_utils import binary_label
 
 
-CNN_IMAGE_SIZE = 320
+CNN_IMAGE_SIZE = 272
+CNN_INPUT_REPRESENTATION = "rgb_resized_padded"
 
 
 class ReferenceCNN(nn.Module):
-    def __init__(self, k=16):
+    def __init__(self, k=16, num_classes=2):
         super().__init__()
         self.features = nn.Sequential(
             nn.Conv2d(3, k, kernel_size=3, padding=1),
@@ -32,7 +33,7 @@ class ReferenceCNN(nn.Module):
         )
         self.classifier = nn.Sequential(
             nn.Flatten(),
-            nn.Linear(4 * k, 2),
+            nn.Linear(4 * k, num_classes),
         )
 
     def forward(self, x):
@@ -40,7 +41,7 @@ class ReferenceCNN(nn.Module):
 
 
 class HighPassCNN(nn.Module):
-    def __init__(self, k=24, dropout=0.35):
+    def __init__(self, k=24, dropout=0.35, num_classes=2):
         super().__init__()
         self.features = nn.Sequential(
             nn.Conv2d(6, k, kernel_size=3, padding=1, bias=False),
@@ -75,7 +76,7 @@ class HighPassCNN(nn.Module):
         self.classifier = nn.Sequential(
             nn.Flatten(),
             nn.Dropout(dropout),
-            nn.Linear(6 * k, 2),
+            nn.Linear(6 * k, num_classes),
         )
 
     def forward(self, x):
@@ -106,6 +107,25 @@ def image_bytes_to_tensor(image_bytes, image_size=CNN_IMAGE_SIZE):
     array = np.asarray(canvas, dtype=np.float32) / 255.0
     array = np.transpose(array, (2, 0, 1))
     return torch.from_numpy(array)
+
+
+def fourier_spectrum_image(image):
+    rgb = np.asarray(image, dtype=np.float32) / 255.0
+    channels = []
+    for channel in range(3):
+        values = rgb[:, :, channel]
+        centered = values - values.mean()
+        spectrum = np.fft.fftshift(np.fft.fft2(centered))
+        magnitude = np.log1p(np.abs(spectrum))
+        lo = magnitude.min()
+        hi = magnitude.max()
+        if hi <= lo:
+            normalized = np.zeros_like(magnitude, dtype=np.float32)
+        else:
+            normalized = np.clip((magnitude - lo) / (hi - lo), 0.0, 1.0)
+        channels.append(normalized)
+    array = np.stack(channels, axis=2)
+    return Image.fromarray((array * 255).astype(np.uint8), mode="RGB")
 
 
 def image_file_to_tensor(image_path):
@@ -243,7 +263,11 @@ def cnn_scores_paths(model, image_paths, batch_size=128):
     with torch.no_grad():
         for x in loader:
             logits = model(x)
-            probs = torch.softmax(logits, dim=1)[:, 1]
+            probs = torch.softmax(logits, dim=1)
+            if probs.shape[1] == 2:
+                probs = probs[:, 1]
+            else:
+                probs = 1.0 - probs[:, 0]
             scores.append(probs.cpu().numpy())
     return np.concatenate(scores)
 

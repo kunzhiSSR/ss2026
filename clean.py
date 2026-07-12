@@ -9,7 +9,7 @@ import pandas as pd
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 
-IMAGE_SIZE = 320
+IMAGE_SIZE = 272
 
 
 def parse_args():
@@ -65,10 +65,29 @@ def clean_image(image, image_size):
     return canvas
 
 
+def fourier_spectrum_image(image):
+    rgb = np.asarray(image, dtype=np.float32) / 255.0
+    channels = []
+    for channel in range(3):
+        values = rgb[:, :, channel]
+        centered = values - values.mean()
+        spectrum = np.fft.fftshift(np.fft.fft2(centered))
+        magnitude = np.log1p(np.abs(spectrum))
+        lo = magnitude.min()
+        hi = magnitude.max()
+        if hi <= lo:
+            normalized = np.zeros_like(magnitude, dtype=np.float32)
+        else:
+            normalized = np.clip((magnitude - lo) / (hi - lo), 0.0, 1.0)
+        channels.append(normalized)
+    array = np.stack(channels, axis=2)
+    return Image.fromarray((array * 255).astype(np.uint8), mode="RGB")
+
+
 def save_clean_image(image, output_path):
     # Save as PNG to avoid introducing additional JPEG compression artifacts.
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(output_path, format="PNG", optimize=True)
+    image.save(output_path, format="PNG")
 
 
 def write_summary_tables(metadata, output_dir):
@@ -255,6 +274,7 @@ def main():
         "n_clean_images": result["n_clean_images"],
         "n_decode_failures": len(result["failures"]),
         "image_size": args.image_size,
+        "cleaned_representation": "rgb_resized_padded",
         "cleaned_manifest": str(result["manifest_path"]),
         "report_artifacts": str(report_dir),
         "elapsed_seconds": round(time.monotonic() - started, 3),

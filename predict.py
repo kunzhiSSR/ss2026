@@ -6,14 +6,16 @@ import joblib
 import pandas as pd
 
 from cnn_utils import HighPassCNN, ReferenceCNN, cnn_scores, read_predict_bytes
-from ml_utils import IMAGE_SIZE
+from ml_utils import IMAGE_SIZE, read_predict_split
+from train import positive_scores
 
 
 def build_cnn(architecture):
     if str(architecture).startswith(("HighPassCNN", "StrongCNN")):
+        num_classes = 6 if "num_classes=6" in str(architecture) else 2
         if "k=8" in str(architecture):
-            return HighPassCNN(k=8, dropout=0.35)
-        return HighPassCNN(k=16, dropout=0.35)
+            return HighPassCNN(k=8, dropout=0.35, num_classes=num_classes)
+        return HighPassCNN(k=16, dropout=0.35, num_classes=num_classes)
     return ReferenceCNN(k=16)
 
 
@@ -49,6 +51,14 @@ def main():
             normalize=payload.get("cnn_normalize", False),
             high_pass=payload.get("cnn_high_pass", False),
         )
+        labels = (scores >= threshold).astype(int)
+    elif payload.get("model_type") == "sklearn":
+        predict_data = read_predict_split(
+            args.data_dir / "predict",
+            image_size=payload.get("image_size", args.image_size),
+        )
+        scores = positive_scores(payload["model"], predict_data["x"])
+        row_ids = predict_data["row_id"]
         labels = (scores >= threshold).astype(int)
     else:
         raise ValueError(f"Unsupported Task 1.2 model type: {payload.get('model_type')}")

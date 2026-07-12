@@ -8,8 +8,8 @@ from PIL import Image, ImageOps
 from scipy.fftpack import dct
 
 
-IMAGE_SIZE = 320
-FEATURE_VERSION = "texture_frequency_features_v5_320_no_metadata"
+IMAGE_SIZE = 272
+FEATURE_VERSION = "texture_frequency_features_v10_272_frequency_forensics"
 
 
 def ensure_dir(path):
@@ -88,6 +88,7 @@ def extract_features_from_image(image):
 
     features.extend(radial_fft_features(gray, bins=24))
     features.extend(dct_features(gray))
+    features.extend(frequency_forensics_features(gray, rgb))
 
     small = image.convert("L").resize((16, 16), Image.Resampling.BILINEAR)
     features.extend((np.asarray(small, dtype=np.float32) / 255.0).ravel())
@@ -153,6 +154,152 @@ def dct_features(gray):
             ]
         )
     return np.asarray(features, dtype=np.float32)
+
+
+def distribution_summary(values):
+    values = np.asarray(values, dtype=np.float64).ravel()
+    if values.size == 0:
+        return np.zeros(5, dtype=np.float32)
+    return np.asarray(
+        [values.mean(), values.std(), *np.quantile(values, [0.25, 0.5, 0.9])],
+        dtype=np.float32,
+    )
+
+
+def normalized_entropy(values):
+    values = np.asarray(values, dtype=np.float64).ravel()
+    total = values.sum()
+    if total <= 0 or values.size <= 1:
+        return 0.0
+    probabilities = values / total
+    probabilities = probabilities[probabilities > 0]
+    return float(-(probabilities * np.log(probabilities)).sum() / np.log(values.size))
+
+
+def residual_and_grid_features(gray):
+    center = gray[1:-1, 1:-1]
+    laplacian = np.abs(
+        4.0 * center
+        - gray[:-2, 1:-1]
+        - gray[2:, 1:-1]
+        - gray[1:-1, :-2]
+        - gray[1:-1, 2:]
+    )
+    residual = distribution_summary(laplacian)
+    residual_hist = normalized_hist(
+        np.clip(laplacian, 0.0, 0.5), bins=12, value_range=(0.0, 0.5)
+    )
+
+    vertical = np.abs(np.diff(gray, axis=1)).mean(axis=0)
+    horizontal = np.abs(np.diff(gray, axis=0)).mean(axis=1)
+    grid_features = []
+    for profile in (vertical, horizontal):
+        for period in (4, 8, 16):
+            boundary = np.arange(period - 1, profile.size, period)
+            mask = np.ones(profile.size, dtype=bool)
+            mask[boundary] = False
+            boundary_mean = float(profile[boundary].mean()) if boundary.size else 0.0
+            background_mean = float(profile[mask].mean()) if mask.any() else 0.0
+            grid_features.extend(
+                [boundary_mean, background_mean, boundary_mean / (background_mean + 1e-6)]
+            )
+    return np.concatenate(
+        [residual, residual_hist, np.asarray(grid_features, dtype=np.float32)]
+    )
+
+
+def block_spectrum_features(gray):
+    # Local spectra retain upsampling patterns that can cancel in a global FFT.
+    sampled = np.asarray(
+        Image.fromarray(np.uint8(np.clip(gray * 255.0, 0, 255))).resize(
+            (128, 128), Image.Resampling.BILINEAR
+        ),
+        dtype=np.float32,
+    ) / 255.0
+    window = np.outer(np.hanning(32), np.hanning(32)).astype(np.float32)
+    rows = []
+    for row in range(4):
+        for column in range(4):
+            patch = sampled[row * 32:(row + 1) * 32, column * 32:(column + 1) * 32]
+            power = np.abs(np.fft.rfft2((patch - patch.mean()) * window)) ** 2
+            yy, xx = np.indices(power.shape)
+            radius = np.sqrt((yy / 31.0) ** 2 + (xx / 16.0) ** 2)
+            total = float(power.sum()) + 1e-12
+            rows.append(
+                [
+                    float(power[radius < 0.25].sum() / total),
+                    float(power[(radius >= 0.25) & (radius < 0.60)].sum() / total),
+                    float(power[radius >= 0.60].sum() / total),
+                    normalized_entropy(power),
+                ]
+            )
+    rows = np.asarray(rows, dtype=np.float32)
+    return np.concatenate(
+        [distribution_summary(rows[:, index]) for index in range(rows.shape[1])]
+    )
+
+
+def frequency_forensics_features(gray, rgb):
+    centered = gray - gray.mean()
+    spectrum = np.abs(np.fft.fftshift(np.fft.fft2(centered)))
+    power = spectrum ** 2
+    log_spectrum = np.log1p(spectrum)
+    h, w = gray.shape
+    yy, xx = np.indices((h, w))
+    dy = yy - h / 2
+    dx = xx - w / 2
+    radius = np.sqrt((dy / (h / 2)) ** 2 + (dx / (w / 2)) ** 2)
+    angle = np.mod(np.arctan2(dy, dx), np.pi)
+
+    features = []
+    total_power = float(power.sum()) + 1e-12
+    for lo, hi in ((0.0, 0.10), (0.10, 0.25), (0.25, 0.50), (0.50, 0.75), (0.75, 1.50)):
+        features.append(float(power[(radius >= lo) & (radius < hi)].sum() / total_power))
+
+    high_mask = (radius >= 0.35) & (radius <= 1.25)
+    high_log = log_spectrum[high_mask]
+    features.extend(distribution_summary(high_log))
+    median = float(np.median(high_log)) + 1e-6
+    features.extend(
+        [
+            float(np.quantile(high_log, 0.99) / median),
+            float(np.quantile(high_log, 0.999) / median),
+            normalized_entropy(power[high_mask]),
+        ]
+    )
+
+    directional = []
+    for lo in np.linspace(0.0, np.pi, 8, endpoint=False):
+        mask = high_mask & (angle >= lo) & (angle < lo + np.pi / 8)
+        directional.append(float(power[mask].sum() / total_power))
+    directional = np.asarray(directional, dtype=np.float32)
+    features.extend(directional)
+    features.extend(
+        [float(directional.std()), float(directional.max() / (directional.mean() + 1e-9))]
+    )
+
+    reduced = np.asarray(
+        Image.fromarray(np.uint8(np.clip(rgb * 255.0, 0, 255))).resize(
+            (96, 96), Image.Resampling.BILINEAR
+        ),
+        dtype=np.float32,
+    ) / 255.0
+    channel_spectra = []
+    for channel in range(3):
+        plane = reduced[:, :, channel] - reduced[:, :, channel].mean()
+        channel_spectra.append(np.log1p(np.abs(np.fft.rfft2(plane))).ravel())
+    for first, second in ((0, 1), (0, 2), (1, 2)):
+        correlation = np.corrcoef(channel_spectra[first], channel_spectra[second])[0, 1]
+        features.append(float(np.nan_to_num(correlation)))
+        features.extend(distribution_summary(np.abs(channel_spectra[first] - channel_spectra[second])))
+
+    return np.concatenate(
+        [
+            np.asarray(features, dtype=np.float32),
+            residual_and_grid_features(gray),
+            block_spectrum_features(gray),
+        ]
+    )
 
 
 def metadata_features(width, height, byte_size):
